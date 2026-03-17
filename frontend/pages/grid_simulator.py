@@ -11,12 +11,15 @@ import pandas as pd
 from core.paper_data import TWO_DISTRICT_STATES_2024, STATE_ORDER
 from core.grid import generate_all_plans
 from core.metrics import count_seat_outcomes, compute_full_metrics
-from database.cache import load_result, save_result
+from core.mcmc import mcmc_grid_outcomes
+from database.cache import load_result, save_result, load_mcmc_result, save_mcmc_result
 from frontend.charts import (
     chart_grid_outcome_bars,
     chart_grid_eg_distribution,
     chart_grid_seats_votes,
 )
+
+_EXHAUSTIVE_MAX_ROWS = 9   # rows above this use MCMC instead of full enumeration
 
 
 @st.cache_resource(show_spinner="Generating district plans…")
@@ -40,9 +43,28 @@ def render():
 
     with ctrl_col:
         st.subheader("⚙️ Controls")
-        rows  = st.select_slider("Grid rows (r)", options=[3, 5, 7, 9], value=9)
+        rows  = st.select_slider(
+            "Grid rows (r)",
+            options=[3, 5, 7, 9, 11, 13, 15, 17, 19, 21],
+            value=9,
+        )
         cols  = 2
         total = rows * cols
+        use_mcmc = rows > _EXHAUSTIVE_MAX_ROWS
+
+        if use_mcmc:
+            st.warning(
+                f"⚠️ 2×{rows} grids are too large for exhaustive enumeration. "
+                "**MCMC sampling** will be used instead."
+            )
+            n_steps = st.select_slider(
+                "MCMC steps",
+                options=[10_000, 25_000, 50_000, 100_000],
+                value=50_000,
+                help="More steps = more accurate, but slower.",
+            )
+        else:
+            n_steps = None
 
         a_count = st.slider(
             "Party A vote count (a_count)",
@@ -92,55 +114,82 @@ def render():
 
     # ── Run / load ────────────────────────────────────────────────────────────
     if run_button:
-        plans = _get_plans(rows, cols)
+        if use_mcmc:
+            # ── MCMC path (large grids) ────────────────────────────────────
+            cached = load_mcmc_result(rows, cols, a_count, n_steps)
+            if cached:
+                c_raw = cached
+                st.info(
+                    f"Loaded from cache. ({c_raw['n_samples']:,} sampled evaluations — "
+                    "MCMC, not exhaustive enumeration)"
+                )
+            else:
+                with st.spinner(f"Running MCMC ({n_steps:,} steps)… up to 90 seconds."):
+                    c_raw = mcmc_grid_outcomes(rows, cols, a_count, n_steps)
+                    save_mcmc_result(rows, cols, a_count, n_steps, c_raw)
+                st.success(f"Done! {c_raw['n_samples']:,} evaluations saved to cache.")
 
-        # Try to load from database; compute if not there
-        cached = load_result(rows, cols, a_count)
-        if cached:
-            c = cached
-            st.info(f"Loaded from database cache. ({len(plans)} valid plans)")
+            c = {0: c_raw["wins_0"], 1: c_raw["wins_1"], 2: c_raw["wins_2"]}
+            total_outcomes = c[0] + c[1] + c[2]
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("MCMC Steps",     f"{n_steps:,}")
+            k2.metric("Total Samples",  f"{c_raw['n_samples']:,}")
+            k3.metric("P(2-0 sweep)",   f"{c[2]/total_outcomes:.1%}")
+            k4.metric("P(1-1 split)",   f"{c[1]/total_outcomes:.1%}")
+
         else:
-            with st.spinner("Computing… this may take up to 60 seconds for large grids."):
-                c = count_seat_outcomes(rows, cols, a_count, plans)
-                save_result(rows, cols, a_count, c, len(plans))
-            st.success("Done! Results saved to database — instant next time.")
+            # ── Exhaustive path (small grids) ──────────────────────────────
+            plans = _get_plans(rows, cols)
+            cached = load_result(rows, cols, a_count)
+            if cached:
+                c = cached
+                st.info(f"Loaded from database cache. ({len(plans)} valid plans)")
+            else:
+                with st.spinner("Computing… this may take up to 60 seconds for large grids."):
+                    c = count_seat_outcomes(rows, cols, a_count, plans)
+                    save_result(rows, cols, a_count, c, len(plans))
+                st.success("Done! Results saved to database — instant next time.")
 
-        total_outcomes = c[0] + c[1] + c[2]
-
-        # KPI row
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Valid Plans",    f"{len(plans):,}")
-        k2.metric("Total Outcomes", f"{total_outcomes:,}")
-        k3.metric("P(2-0 sweep)",   f"{c[2]/total_outcomes:.1%}")
-        k4.metric("P(1-1 split)",   f"{c[1]/total_outcomes:.1%}")
+            total_outcomes = c[0] + c[1] + c[2]
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Valid Plans",    f"{len(plans):,}")
+            k2.metric("Total Outcomes", f"{total_outcomes:,}")
+            k3.metric("P(2-0 sweep)",   f"{c[2]/total_outcomes:.1%}")
+            k4.metric("P(1-1 split)",   f"{c[1]/total_outcomes:.1%}")
 
         st.plotly_chart(chart_grid_outcome_bars(c, rows, a_count), use_container_width=True)
 
-        # ── Detailed metrics ──────────────────────────────────────────────────
-        if st.checkbox("Show detailed metrics (EG distribution + seats-votes curve)"):
-            cache_key = f"full_df_{rows}_{a_count}"
-            if cache_key not in st.session_state:
-                with st.spinner("Building full metrics DataFrame…"):
-                    df_full = compute_full_metrics(rows, cols, a_count, plans)
-                    st.session_state[cache_key] = df_full
-            df_full = st.session_state[cache_key]
+        # ── Detailed metrics (exhaustive only) ────────────────────────────────
+        if not use_mcmc:
+            if st.checkbox("Show detailed metrics (EG distribution + seats-votes curve)"):
+                cache_key = f"full_df_{rows}_{a_count}"
+                if cache_key not in st.session_state:
+                    with st.spinner("Building full metrics DataFrame…"):
+                        df_full = compute_full_metrics(rows, cols, a_count, plans)
+                        st.session_state[cache_key] = df_full
+                df_full = st.session_state[cache_key]
 
-            left_chart, right_chart = st.columns(2)
-            with left_chart:
-                st.plotly_chart(chart_grid_eg_distribution(df_full), use_container_width=True)
-                pct_over = (df_full["efficiency_gap"].abs() > 0.08).mean()
-                st.caption(f"{pct_over:.1%} of outcomes exceed the |EG| > 8% threshold.")
-            with right_chart:
-                st.plotly_chart(chart_grid_seats_votes(df_full), use_container_width=True)
+                left_chart, right_chart = st.columns(2)
+                with left_chart:
+                    st.plotly_chart(chart_grid_eg_distribution(df_full), use_container_width=True)
+                    pct_over = (df_full["efficiency_gap"].abs() > 0.08).mean()
+                    st.caption(f"{pct_over:.1%} of outcomes exceed the |EG| > 8% threshold.")
+                with right_chart:
+                    st.plotly_chart(chart_grid_seats_votes(df_full), use_container_width=True)
 
-            with st.expander("📥 Download full results as CSV"):
-                csv = df_full.to_csv(index=False)
-                st.download_button(
-                    label="Download CSV",
-                    data=csv,
-                    file_name=f"grid_2x{rows}_a{a_count}.csv",
-                    mime="text/csv",
-                )
+                with st.expander("📥 Download full results as CSV"):
+                    csv = df_full.to_csv(index=False)
+                    st.download_button(
+                        label="Download CSV",
+                        data=csv,
+                        file_name=f"grid_2x{rows}_a{a_count}.csv",
+                        mime="text/csv",
+                    )
+        else:
+            st.caption(
+                "Detailed EG distribution is available for grids ≤ 2×9 (exhaustive mode). "
+                "For full MCMC ensemble analysis, use the **🎲 MCMC Ensemble** page."
+            )
 
         # ── Compare multiple vote splits side by side ─────────────────────────
         st.subheader("Compare across vote splits")
@@ -153,12 +202,21 @@ def render():
             import plotly.graph_objects as go
             fig_compare = go.Figure()
             for ac in [a_count] + extra_counts:
-                c2 = load_result(rows, cols, ac)
-                if c2 is None:
-                    with st.spinner(f"Computing a_count={ac}…"):
-                        c2 = count_seat_outcomes(rows, cols, ac, plans)
-                        save_result(rows, cols, ac, c2, len(plans))
-                tot2 = c2[0] + c2[1] + c2[2]
+                if use_mcmc:
+                    c2_raw = load_mcmc_result(rows, cols, ac, n_steps)
+                    if c2_raw is None:
+                        with st.spinner(f"Computing a_count={ac} via MCMC…"):
+                            c2_raw = mcmc_grid_outcomes(rows, cols, ac, n_steps)
+                            save_mcmc_result(rows, cols, ac, n_steps, c2_raw)
+                    c2 = {0: c2_raw["wins_0"], 1: c2_raw["wins_1"], 2: c2_raw["wins_2"]}
+                    tot2 = c2[0] + c2[1] + c2[2]
+                else:
+                    c2 = load_result(rows, cols, ac)
+                    if c2 is None:
+                        with st.spinner(f"Computing a_count={ac}…"):
+                            c2 = count_seat_outcomes(rows, cols, ac, plans)
+                            save_result(rows, cols, ac, c2, len(plans))
+                    tot2 = c2[0] + c2[1] + c2[2]
                 fig_compare.add_trace(go.Bar(
                     name=f"a={ac}/{total} ({ac/total:.0%})",
                     x=["Wins 0 seats", "1-1 Split", "Wins both seats"],

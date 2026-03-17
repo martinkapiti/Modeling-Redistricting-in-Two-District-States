@@ -15,6 +15,7 @@ All real logic lives in the frontend/pages/ folder.
 import streamlit as st
 from frontend.styles import GLOBAL_CSS
 from frontend.pages import home, state_analysis, grid_simulator, cache_viewer
+from frontend.pages import map_view, mcmc_analysis, clustering_view
 
 # ─── Page configuration ───────────────────────────────────────────────────────
 st.set_page_config(
@@ -40,6 +41,9 @@ with st.sidebar:
             "🏠  Home",
             "📊  2024 State Analysis",
             "🔬  Grid Simulator",
+            "🗺️  Interactive Map",
+            "🎲  MCMC Ensemble",
+            "📍  Vote Clustering",
             "🗄️  Computation Cache",
         ],
         label_visibility="collapsed",
@@ -52,7 +56,10 @@ with st.sidebar:
     st.caption("Grid results are cached in `redistricting.db`.")
 
 # ─── Route to the selected page ───────────────────────────────────────────────
-if   "Home"           in page: home.render()
-elif "State Analysis" in page: state_analysis.render()
-elif "Grid Simulator" in page: grid_simulator.render()
-elif "Cache"          in page: cache_viewer.render()
+if   "Home"             in page: home.render()
+elif "State Analysis"   in page: state_analysis.render()
+elif "Grid Simulator"   in page: grid_simulator.render()
+elif "Interactive Map"  in page: map_view.render()
+elif "MCMC Ensemble"    in page: mcmc_analysis.render()
+elif "Vote Clustering"  in page: clustering_view.render()
+elif "Cache"            in page: cache_viewer.render()
